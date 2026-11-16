@@ -1,9 +1,12 @@
 """Учебная оптимизация маршрута и времени выезда из Клина в Тверь."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from math import ceil, isfinite
 from pathlib import Path
 import re
@@ -12,13 +15,18 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from city_routing import RoutingUnavailable, cities, city_plan
+from avtodor_tariffs import fetch_m4, match_m4_sections
+from city_routing import OSRM_URL, RoutingUnavailable, cities, city_plan, discover_routes, find_city
+
+from toll_pricing import (PUBLIC_SOURCE, SOURCE as TOLL_SOURCE,
+                          public_route_quotes, route_quotes)
 
 MINUTES_PER_DAY = 1440
 IDLE_LITRES_PER_HOUR = 0.6
 EPSILON = 1e-8
 OBJECTIVES = {
     "cost": "прямые расходы",
+    "distance": "расстояние",
     "fuel": "расход топлива",
     "duration": "время в пути",
     "score": "расходы с оценкой времени",
@@ -28,18 +36,19 @@ OBJECTIVES = {
 @dataclass(frozen=True)
 class Segment:
     name: str
-    km: int
+    km: float
     grade: float
-    radius: int
+    radius: int | None
     # Пары (км/ч, мин задержки на км) вне пика, утром и вечером.
     rates: tuple[tuple[float, float], ...]
     paid: bool = False
+    toll_rubles: int | None = None
 
 
 @dataclass(frozen=True)
 class Route:
     name: str
-    toll: int
+    toll: float | None
     segments: tuple[Segment, ...]
 
 
@@ -48,18 +57,18 @@ class Trip:
     route: Route
     departure: int
     arrival: float
-    km: int
+    km: float
     fuel: float
     fuel_cost: float
-    score: float
+    score: float | None
 
     @property
     def duration(self) -> float:
         return self.arrival - self.departure
 
     @property
-    def cost(self) -> float:
-        return self.fuel_cost + self.route.toll
+    def cost(self) -> float | None:
+        return None if self.route.toll is None else self.fuel_cost + self.route.toll
 
 
 FREE_WEST = Segment("М-10: Клин — Завидово", 31, 0.45, 850,
@@ -82,6 +91,98 @@ ROUTES = (
     Route("М-10 → М-11", 140, (FREE_WEST, ZAVIDOVO_ACCESS, PAID_EAST, TVER_ACCESS)),
     Route("М-11", 370, (KLIN_ACCESS, PAID_WEST, PAID_EAST, TVER_ACCESS)),
 )
+
+
+# Учебные расстояния, скорости, уклоны и задержки. Плата за указанные
+# въезды и съезды берётся из опубликованных таблиц категории I.
+MOSCOW_ACCESS = Segment("Москва · подъезд к М-11", 25, 0.15, 800,
+                        ((55, 0.1), (40, 0.25), (37, 0.30)))
+MOSCOW_M10 = Segment("М-10 · Москва — Солнечногорск", 68, 0.25, 900,
+                     ((65, 0.12), (48, 0.27), (46, 0.32)))
+NORTH_M10 = Segment("М-10 · Солнечногорск — Санкт-Петербург через Тверь и Великий Новгород",
+                    634, 0.25, 1200, ((75, 0.07), (60, 0.14), (59, 0.16)))
+MOSCOW_M11 = Segment("М-11 · км 15–58", 43, 0.12, 2300,
+                     ((95, 0.015), (86, 0.03), (85, 0.04)), paid=True)
+NORTH_M11 = Segment("М-11 · км 58–684", 626, 0.15, 2500,
+                    ((98, 0.005), (96, 0.01), (94, 0.01)), paid=True)
+SPB_ACCESS = Segment("Санкт-Петербург · КАД и городские дороги", 23, 0.12, 1000,
+                     ((55, 0.09), (43, 0.21), (40, 0.27)))
+
+KAZAN_FREE = Segment("М-7 · Казань — Владимир через Чебоксары и Нижний Новгород",
+                     630, 0.4, 1000, ((77, 0.08), (65, 0.15), (63, 0.19)))
+VLADIMIR_FREE = Segment("М-7 · Владимир — Москва", 190, 0.3, 850,
+                        ((70, 0.12), (55, 0.28), (52, 0.32)))
+VLADIMIR_LINK = Segment("Владимир · подъезд к М-12", 12, 0.3, 750,
+                        ((60, 0.08), (48, 0.19), (48, 0.19)))
+KAZAN_LINK = Segment("Казань · подъезд к М-12 по Р-239", 29, 0.25, 850,
+                     ((65, 0.08), (50, 0.19), (48, 0.23)))
+KAZAN_PAID = Segment("М-12 · Казань (Р-239) — Владимир", 610, 0.2, 2500,
+                     ((100, 0.01), (97, 0.02), (94, 0.025)), paid=True)
+VLADIMIR_PAID = Segment("М-12 · Владимир — Москва", 170, 0.18, 2500,
+                        ((100, 0.01), (95, 0.03), (92, 0.04)), paid=True)
+
+NORTH_ROUTES = (
+    Route("М-10 · бесплатный", 0, (MOSCOW_M10, NORTH_M10)),
+    Route("М-10 + М-11 · въезд у Солнечногорска", 3956, (MOSCOW_M10, NORTH_M11, SPB_ACCESS)),
+    Route("М-11 · платный", 4906, (MOSCOW_ACCESS, MOSCOW_M11, NORTH_M11, SPB_ACCESS)),
+)
+KAZAN_ROUTES = (
+    Route("М-7 · бесплатный", 0, (KAZAN_FREE, VLADIMIR_FREE)),
+    Route("М-7 + М-12 · через Владимир", 1737,
+          (KAZAN_FREE, VLADIMIR_LINK, VLADIMIR_PAID, MOSCOW_ACCESS)),
+    Route("М-12 · платный", 5847, (KAZAN_LINK, KAZAN_PAID, VLADIMIR_PAID, MOSCOW_ACCESS)),
+)
+# М-4 до северного въезда в Воронеж. Плата за ПВП 62 — отдельная
+# развязка внутри км 21–93, а ПВП 515 находится за выбранным съездом.
+M4_TARIFF = "https://avtodor-tr.ru/road/tariffs/#m4"
+M4_PAID_RATES = ((98, 0.025), (94, 0.04), (93, 0.045))
+M4_BYPASS_RATES = ((72, 0.08), (61, 0.16), (58, 0.20))
+M4_SECTIONS = (
+    (21, 93, 310, 77, "Каширское шоссе"),
+    (93, 211, 400, 131, "Р-22, Р-114 и Узловая"),
+    (211, 266, 260, 61, "Крутой Верх — Богородицк — Кузовка"),
+    (266, 322, 260, 63, "Чернятино — Покровка — Пушкари"),
+    (322, 401, 370, 87, "Бабарыкино, Яркино и Елец"),
+    (401, 464, 230, 70, "Старая М-4 через Задонск и Хлевное"),
+)
+M4_APPROACH = Segment("Москва · подъезд к М-4", 25, 0.15, 800,
+                      ((55, 0.1), (40, 0.25), (37, 0.30)))
+VORONEZH_ACCESS = Segment("М-4 · км 464–492 и северный въезд в Воронеж", 46, 0.25, 1000,
+                          ((69, 0.06), (56, 0.14), (52, 0.20)))
+M4_MAIN = tuple(
+    Segment(f"М-4 · км {start}–{finish}", finish - start, 0.22, 2200, M4_PAID_RATES,
+            paid=True, toll_rubles=toll)
+    for start, finish, toll, _, _ in M4_SECTIONS
+)
+M4_BYPASSES = tuple(
+    Segment(f"Объезд км {start}–{finish} · {name}", distance, 0.3, 850, M4_BYPASS_RATES)
+    for start, finish, _, distance, name in M4_SECTIONS
+)
+VORONEZH_ROUTES = (
+    Route("М-4 · бесплатные объезды", 0, (M4_APPROACH, *M4_BYPASSES, VORONEZH_ACCESS)),
+    Route("М-4 · платно до Быковки, далее объезды",
+          sum(segment.toll_rubles or 0 for segment in M4_MAIN[:2]),
+          (M4_APPROACH, *M4_MAIN[:2], *M4_BYPASSES[2:], VORONEZH_ACCESS)),
+    Route("М-4 «Дон» · платный основной ход",
+          sum(segment.toll_rubles or 0 for segment in M4_MAIN),
+          (M4_APPROACH, *M4_MAIN, VORONEZH_ACCESS)),
+)
+M11_TARIFF = "https://avtodor-tr.ru/upload/iblock/402/k44r7q8jiukdw84ropm7pgd9khjh5o4h.pdf"
+M11_CONCESSION = "https://m11-neva.ru/upload/iblock/932/o3urum9w3ea9pvskhhrw7uh4b97klvkv.pdf"
+M12_TARIFF = "https://avtodor-tr.ru/upload/iblock/fe5/a2e7y350b1wrbw28x181m10z1eeblnfd.pdf"
+NORTH_SOURCES = (("Автодор · М-11 км 58–684", M11_TARIFF),
+                 ("МСС · М-11 км 15–58", M11_CONCESSION))
+CORRIDORS = {
+    ("Москва", "Воронеж"): (VORONEZH_ROUTES, (("Автодор · М-4 и бесплатные объезды", M4_TARIFF),)),
+    ("Москва", "Санкт-Петербург"): (NORTH_ROUTES, NORTH_SOURCES),
+    ("Казань", "Москва"): (KAZAN_ROUTES, (("Автодор · М-12", M12_TARIFF),)),
+    ("Клин", "Тверь"): (
+        (ROUTES[0], replace(ROUTES[1], toll=150), replace(ROUTES[2], toll=410)),
+        (("Автодор · М-11", M11_TARIFF),),
+    ),
+}
+CITY_FUEL_PRICE = 65.0
+CITY_PEAK_DELAY = 10.0
 
 
 def consumption(speed: float, grade: float, radius: int | None) -> float:
@@ -116,17 +217,21 @@ def simulate(route: Route, departure: int, price: float, value_of_time: float) -
                 available_km = (until - time) / minutes_per_km
                 driven = min(remaining, available_km)
                 time = until if available_km <= remaining else time + driven * minutes_per_km
-                fuel += driven * (consumption(speed, grade, segment.radius) / 100
+                fuel += driven * (consumption(min(130, max(10, speed)), grade, segment.radius) / 100
                                   + IDLE_LITRES_PER_HOUR * idle / 60)
                 remaining -= driven
 
     fuel_cost = fuel * price
-    score = fuel_cost + route.toll + value_of_time * (time - departure) / 60
+    score = (None if route.toll is None
+             else fuel_cost + route.toll + value_of_time * (time - departure) / 60)
     return Trip(route, departure, time, sum(s.km for s in route.segments), fuel, fuel_cost, score)
 
 
 def ranking(trip: Trip, objective: str) -> tuple[float, ...]:
-    return getattr(trip, objective), trip.cost, trip.fuel, trip.arrival, trip.departure
+    metric = trip.km if objective == "distance" else getattr(trip, objective)
+    cost = trip.cost
+    return (float("inf") if metric is None else metric,
+            float("inf") if cost is None else cost, trip.fuel, trip.arrival, trip.departure)
 
 
 def parse_time(value: str) -> int:
@@ -171,7 +276,8 @@ def is_feasible(trip: Trip, deadline: int | None) -> bool:
 
 
 def plan(start: int, end: int, deadline: int | None, price: float,
-         value_of_time: float, objective: str) -> tuple[list[Trip], list[Trip], Trip | None]:
+         value_of_time: float, objective: str,
+         routes: tuple[Route, ...] = ROUTES) -> tuple[list[Trip], list[Trip], Trip | None]:
     if start > end:
         raise ValueError("Конец окна выезда должен быть не раньше начала.")
     if deadline is not None and deadline < start:
@@ -185,27 +291,32 @@ def plan(start: int, end: int, deadline: int | None, price: float,
 
     departures = [*range(start, end, 15), end]
     trips = [simulate(route, departure, price, value_of_time)
-             for departure in departures for route in ROUTES]
+             for departure in departures for route in routes]
     ranked = sorted((trip for trip in trips if is_feasible(trip, deadline)),
                     key=lambda trip: ranking(trip, objective))
     per_route = []
-    for route in ROUTES:
+    for route in routes:
         best = next((trip for trip in ranked if trip.route == route), None)
         if best is None:
             best = min((trip for trip in trips if trip.route == route),
                        key=lambda trip: trip.arrival)
         per_route.append(best)
-    return trips, per_route, ranked[0] if ranked else None
+    best = next((trip for trip in ranked if objective not in {"cost", "score"} or trip.cost is not None), None)
+    return trips, per_route, best
 
 
 def web_plan(query: str) -> dict:
     fields = parse_qs(query, keep_blank_values=True, max_num_fields=6)
+    return study_plan(fields, ROUTES)
+
+
+def study_plan(fields: dict[str, list[str]], routes: tuple[Route, ...]) -> dict:
     start = parse_time(fields["start"][0])
     end = parse_time(fields["end"][0])
     deadline_text = fields["deadline"][0]
     deadline = parse_time(deadline_text) if deadline_text else None
     trips, per_route, best = plan(start, end, deadline, float(fields["price"][0]),
-                                  float(fields["valueOfTime"][0]), fields["objective"][0])
+                                  float(fields["valueOfTime"][0]), fields["objective"][0], routes)
     return {
         "trips": [{
             "route": {"name": trip.route.name, "toll": trip.route.toll},
@@ -225,6 +336,224 @@ def web_plan(query: str) -> dict:
         "legs": [{"name": segment.name, "km": segment.km, "paid": segment.paid}
                  for segment in best.route.segments] if best is not None else [],
     }
+
+
+def compare_cities(query: str) -> dict:
+    fields = parse_qs(query, keep_blank_values=True, max_num_fields=10)
+    if "departure" in fields:
+        return fixed_departure(fields)
+    return compare_city_window(fields)
+
+
+def compare_city_window(fields: dict[str, list[str]]) -> dict:
+    start, finish = (find_city(fields[key][0]) for key in ("origin", "destination"))
+    if start == finish:
+        raise ValueError("Выберите два разных города.")
+    peak = float(fields["peak"][0])
+    if not isfinite(peak) or not 0 <= peak <= 120:
+        raise ValueError("Задержка в час пик должна быть от 0 до 120 мин на 100 км.")
+
+    candidates = discover_routes(start, finish, os.environ.get("ROUTE_PLANNER_OSRM_URL", OSRM_URL))
+    tolls = json.loads(fields.get("tolls", ["{}"])[0])
+    if not isinstance(tolls, dict) or set(tolls) - {candidate["id"] for candidate in candidates}:
+        raise ValueError("Список маршрутов изменился. Запустите поиск заново.")
+    routes = []
+    for index, candidate in enumerate(candidates, 1):
+        kind = candidate["toll_road"]
+        name = f"Вариант {index} · " + ("с платными участками" if kind is True
+                                     else "без платных участков" if kind is False
+                                     else "платность не определена")
+        amount = tolls.get(candidate["id"])
+        toll = float(amount) if amount is not None else (0 if kind is False else None)
+        if toll is not None and (not isfinite(toll) or not 0 <= toll <= 100000):
+            raise ValueError("Плата за проезд должна быть от 0 до 100 000 ₽.")
+        km = candidate["distance"] / 1000
+        speed = km * 3600 / candidate["duration"]
+        rates = ((speed, 0), (speed, peak / 100), (speed, peak / 100))
+        routes.append(Route(name, toll, (Segment(name, km, 0, None, rates, paid=kind is True),)))
+
+    result = study_plan(fields, tuple(routes))
+    return {"origin": start.label, "destination": finish.label, "study": result,
+            "candidates": [{"id": candidate["id"], "name": route.name,
+                            "toll": route.toll, "geometry": candidate["geometry"],
+                            "paidRoads": candidate.get("paid_roads", [])}
+                           for candidate, route in zip(candidates, routes)],
+            "provider": candidates[0]["provider"],
+            "missingTolls": sum(route.toll is None for route in routes)}
+
+
+TARIFF_REFERENCES = (
+    (r"(?<!\w)[мm][-– ]?11(?!\d)|нева", "Тарифы М-11, км 15–58",
+     "https://m11-neva.ru/documentation/"),
+    (r"(?<!\w)[мm][-– ]?(?:1|3|4|11|12)(?!\d)|[аa][-– ]?(?:113|289)|цкад|тольятти|выезд.*уф",
+     "Тарифы Автодора", "https://avtodor-tr.ru/road/tariffs/"),
+    (r"зсд|западн.*скоростн.*диаметр",
+     "Тарифы ЗСД", "https://nch-spb.com/"),
+    (r"мсд|московский скоростной диаметр",
+     "Тарифы МСД", "https://msd.mos.ru/payment"),
+    (r"одинцов|багратиона",
+     "Тарифы «Главной дороги»", "https://m-road.ru/tariffs/"),
+    (r"мытищинск|хабаровск",
+     "Тарифы «Транстолл»", "https://vis-transtoll.ru/"),
+    (r"кам\w*|буй|удмурт",
+     "Тарифы мостов через Каму и Буй", "https://osa-kama.ru/tarify/"),
+)
+
+def tariff_references(road_names):
+    roads = " ".join(road_names).casefold()
+    links = [(label, url) for pattern, label, url in TARIFF_REFERENCES if re.search(pattern, roads)]
+    return links or [("Каталог операторов платных дорог",
+                      "https://avtodor-tr.ru/transponder/interoperability/")]
+
+
+def next_moscow_departure(departure):
+    now = datetime.now(ZoneInfo("Europe/Moscow"))
+    start = now.replace(hour=departure // 60, minute=departure % 60, second=0, microsecond=0)
+    if start < now.replace(second=0, microsecond=0):
+        start += timedelta(days=1)
+    return start
+
+
+def refresh_m4(routes, departure, tariffs):
+    if tariffs is None:
+        return routes, "М-4 · сохранённые тарифы"
+    start = next_moscow_departure(departure)
+    by_name = {segment.name: tariffs[(a, b)]
+               for segment, (a, b, *_rest) in zip(M4_MAIN, M4_SECTIONS)}
+    updated = []
+    for route in routes:
+        segments = []
+        for index, segment in enumerate(route.segments, 1):
+            if segment.name in by_name:
+                prefix = replace(route, segments=route.segments[:index])
+                trip = simulate(prefix, departure, CITY_FUEL_PRICE, 0)
+                crossing = start + timedelta(minutes=trip.duration)
+                ordinary_weekday = crossing.weekday() < 4
+                segment = replace(segment, toll_rubles=by_name[segment.name][not ordinary_weekday])
+            segments.append(segment)
+        total = sum(segment.toll_rubles or 0 for segment in segments)
+        updated.append(replace(route, segments=tuple(segments), toll=total))
+    return tuple(updated), "М-4 · тарифы загружены с сайта Автодора"
+
+
+def fixed_departure(fields: dict[str, list[str]]) -> dict:
+    departure = parse_time(fields["departure"][0])
+    start, finish = (find_city(fields[key][0]) for key in ("origin", "destination"))
+    if start == finish:
+        raise ValueError("Выберите два разных города.")
+
+    pair = (start.name, finish.name)
+    reverse = pair not in CORRIDORS and pair[::-1] in CORRIDORS
+    corridor_key = pair[::-1] if reverse else pair
+    corridor = CORRIDORS.get(corridor_key)
+    m4_corridor = corridor_key == ("Москва", "Воронеж")
+    m4_tariffs = fetch_m4() if m4_corridor else None
+    if corridor:
+        routes, sources = corridor
+        if reverse:
+            routes = tuple(replace(route, segments=tuple(
+                replace(segment, grade=-segment.grade) for segment in reversed(route.segments)
+            )) for route in routes)
+        if corridor_key == ("Москва", "Санкт-Петербург"):
+            full_m11 = routes[-1]
+            concession = next(index for index, segment in enumerate(full_m11.segments)
+                              if segment.name == MOSCOW_M11.name)
+            to_toll_exit = replace(full_m11, segments=full_m11.segments[:concession + 1])
+            crossing = simulate(to_toll_exit, departure, CITY_FUEL_PRICE, 0).arrival % MINUTES_PER_DAY
+            concession_toll = 680 if 60 <= crossing < 360 else 950
+            routes = (*routes[:-1], replace(full_m11, toll=3956 + concession_toll))
+        provider = "Учебные маршруты по опубликованным тарифам"
+        if m4_corridor:
+            routes, provider = refresh_m4(routes, departure, m4_tariffs)
+        candidates = [{
+            "name": route.name,
+            "geometry": None,
+            "roads": [f"{segment.name} ({segment.toll_rubles} ₽)"
+                      if segment.toll_rubles is not None else segment.name
+                      for segment in route.segments],
+        } for route in routes]
+    else:
+        routes, sources, candidates = (), (), []
+        provider = ""
+
+    toll_api = bool(os.environ.get("TOLLGURU_API_KEY", "").strip())
+    try:
+        found = discover_routes(start, finish, os.environ.get("ROUTE_PLANNER_OSRM_URL", OSRM_URL))
+    except (RoutingUnavailable, ValueError):
+        if not corridor:
+            raise
+        found = ()
+
+    quotes = route_quotes(found, departure) if found else []
+    public_quotes = public_route_quotes(found, departure) if found else []
+    m4_matches = [
+        match_m4_sections(route.get("toll_maneuvers", ()))
+        if route["toll_road"] is True and toll is None else None
+        for route, (_, toll) in zip(found, quotes)
+    ]
+    if any(m4_matches) and not m4_corridor:
+        m4_tariffs = fetch_m4()
+    online_routes = []
+    for index, (route, (api_paid, toll), m4_sections, public_toll) in enumerate(
+            zip(found, quotes, m4_matches, public_quotes), 1):
+        mapped_paid = route["toll_road"]
+        if api_paid is False and mapped_paid is True:
+            api_paid, toll = None, None
+        paid = mapped_paid if api_paid is None else api_paid
+        if paid is None and public_toll == 0:
+            paid = False
+        if paid is False:
+            toll = 0
+        source = "TollGuru" if api_paid is not None and toll is not None else None
+        if toll is None and public_toll is not None:
+            toll = public_toll
+            source = "Платная дорога"
+        if m4_sections and m4_tariffs is not None:
+            start_time = next_moscow_departure(departure)
+            toll = sum(m4_tariffs[bounds][(start_time + timedelta(seconds=elapsed)).weekday() >= 4]
+                       for bounds, elapsed in m4_sections.items())
+            source = "Автодор"
+        kind = "с платными участками" if paid is True else (
+            "без платных участков" if paid is False else "платность не определена")
+        name = f"Вариант {index} · {kind}"
+        km = route["distance"] / 1000
+        speed = km * 3600 / route["duration"]
+        rates = ((speed, 0), (speed, CITY_PEAK_DELAY / 100), (speed, CITY_PEAK_DELAY / 100))
+        online_routes.append(Route(name, toll, (Segment(name, km, 0, None, rates),)))
+        road_details = list(route.get("paid_roads", []))
+        if source:
+            road_details.append(f"Источник тарифа: {source}")
+        candidates.append({"name": name, "geometry": route["geometry"], "roads": road_details,
+                           "tollSource": source,
+                           "tariffReferences": tariff_references(route.get("paid_roads", ()))
+                           if toll is None else []})
+    routes = (*routes, *online_routes)
+    if found:
+        providers = ", ".join(dict.fromkeys(route["provider"] for route in found))
+        provider = f"{provider} · {providers}" if provider else providers
+    online_toll_count = sum(
+        candidate.get("tollSource") is not None for candidate in candidates
+    )
+    if any(candidate.get("tollSource") == "Автодор" for candidate in candidates) and not m4_corridor:
+        sources = (*sources, ("Автодор · тарифы М-4", M4_TARIFF))
+    if any(candidate.get("tollSource") == "TollGuru" for candidate in candidates):
+        sources = (*sources, TOLL_SOURCE)
+    if any(candidate.get("tollSource") == "Платная дорога" for candidate in candidates):
+        sources = (*sources, PUBLIC_SOURCE)
+
+    # Тот же расчёт расхода и затрат, ровно на заданное время.
+    time = format_time(departure)
+    study = study_plan({"start": [time], "end": [time], "deadline": [""],
+                        "price": [str(CITY_FUEL_PRICE)], "valueOfTime": ["0"],
+                        "objective": ["cost"]}, tuple(routes))
+    trips = study["trips"]
+    return {"origin": start.label, "destination": finish.label, "study": study,
+            "candidates": candidates, "provider": provider, "sources": sources,
+            "fuelPrice": CITY_FUEL_PRICE, "estimated": corridor is not None,
+            "onlineTollsConfigured": toll_api, "onlineTollCount": online_toll_count,
+            "missingTolls": sum(route.toll is None for route in routes),
+            "fastest": min(range(len(trips)), key=lambda index: trips[index]["duration"]),
+            "fuelBest": min(range(len(trips)), key=lambda index: trips[index]["fuel"])}
 
 
 def serve_web() -> None:
@@ -247,12 +576,14 @@ def serve_web() -> None:
             if target.path == "/":
                 self.respond(200, "text/html; charset=utf-8", page)
                 return
-            if target.path not in {"/api/plan", "/api/cities", "/api/city-route"}:
+            if target.path not in {"/api/plan", "/api/cities", "/api/city-route", "/api/city-compare"}:
                 self.send_error(404)
                 return
             try:
                 if target.path == "/api/cities":
                     result = sorted(city.label for city in cities())
+                elif target.path == "/api/city-compare":
+                    result = compare_cities(target.query)
                 elif target.path == "/api/city-route":
                     fields = parse_qs(target.query, keep_blank_values=True, max_num_fields=3)
                     result = city_plan(fields["origin"][0], fields["destination"][0],
